@@ -1,0 +1,18 @@
+# Lupe ignore — files and directories lupe will not snapshot
+.git
+.lupe
+target
+node_modules
+.next
+dist
+build
+out
+.cache
+.turbo
+.vercel
+__pycache__
+.venv
+venv
+coverage
+*.map
+*.pyc

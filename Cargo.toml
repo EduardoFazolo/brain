@@ -1,0 +1,12 @@
+[package]
+name = "brain"
+version = "0.3.0"
+edition = "2021"
+description = "Local plain-file knowledge store for agents and humans"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
