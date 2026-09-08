@@ -9,6 +9,7 @@
 //   global : ~/.brain (override with BRAIN_HOME)
 //   local  : <repo-root>/<local-dir> (default ".brain", configurable, git-ignored)
 
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Read};
@@ -39,6 +40,11 @@ struct Opts {
     tags: Vec<String>,
     category: Option<String>,
     limit: usize,
+    scan: bool,
+    all: bool,
+    sync: bool,
+    paths: bool,
+    at: Option<String>,
 }
 
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
@@ -54,6 +60,11 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         tags: vec![],
         category: None,
         limit: 10,
+        scan: false,
+        all: false,
+        sync: false,
+        paths: false,
+        at: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -68,6 +79,14 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--json" | "-j" => o.json = true,
             "--help" | "-h" => o.help = true,
             "--version" | "-V" => o.version = true,
+            "--scan" | "--rescan" => o.scan = true,
+            "--all" | "-a" => o.all = true,
+            "--sync" => o.sync = true,
+            "--paths" | "-p" => o.paths = true,
+            "--at" => {
+                i += 1;
+                o.at = Some(args.get(i).ok_or("--at needs a path")?.clone());
+            }
             "--file" | "-f" => {
                 i += 1;
                 o.file = Some(args.get(i).ok_or("--file needs a value")?.clone());
@@ -1091,7 +1110,7 @@ fn cmd_history(o: &Opts) {
             cat,
             name,
             vs.len(),
-            if live.exists() { "" } else { " (entry currently deleted)" }
+            if live.exists() || cat == "claude-skills" { "" } else { " (entry currently deleted)" }
         );
         for v in &vs {
             let raw = fs::read_to_string(&v.path).unwrap_or_default();
@@ -1344,13 +1363,14 @@ fn cmd_path(o: &Opts) {
 }
 
 fn cmd_config(o: &Opts) {
-    const KEYS: [&str; 2] = ["local-dir", "skills-dir"];
+    const KEYS: [&str; 3] = ["local-dir", "skills-dir", "skill-roots"];
     match o.positionals.get(1).map(|s| s.as_str()) {
         Some("get") => {
             let key = o.positionals.get(2).unwrap_or_else(|| die("usage: brain config get <key>"));
             match key.as_str() {
                 "local-dir" => println!("{}", local_dir_name()),
                 "skills-dir" => println!("{}", skills_dir_name()),
+                "skill-roots" => println!("{}", skill_roots_display()),
                 _ => die(&format!("unknown key '{key}' — known: {}", KEYS.join(", "))),
             }
         }
@@ -1376,12 +1396,30 @@ fn cmd_config(o: &Opts) {
                     config_set(key, val.trim_end_matches('/'));
                     println!("skills-dir = {} (used by install-skill/uninstall-skill)", val.trim_end_matches('/'));
                 }
+                "skill-roots" => {
+                    let roots: Vec<String> = val
+                        .split(',')
+                        .map(|r| r.trim().trim_end_matches('/').to_string())
+                        .filter(|r| !r.is_empty())
+                        .collect();
+                    if roots.is_empty() {
+                        die("skill-roots must be a comma-separated list of directories (~ allowed)");
+                    }
+                    for r in &roots {
+                        if !expand_tilde(r).is_dir() {
+                            die(&format!("skill-roots: '{r}' is not a directory"));
+                        }
+                    }
+                    config_set(key, &roots.join(","));
+                    println!("skill-roots = {} (run `brain scan-skills` to rebuild the index)", roots.join(","));
+                }
                 _ => die(&format!("unknown key '{key}' — known: {}", KEYS.join(", "))),
             }
         }
         Some("list") | None => {
             println!("local-dir = {}", local_dir_name());
             println!("skills-dir = {}", skills_dir_name());
+            println!("skill-roots = {}", skill_roots_display());
         }
         Some(other) => die(&format!("unknown config subcommand '{other}' — get | set | list")),
     }
@@ -1475,6 +1513,7 @@ fn cmd_install_skill(o: &Opts) {
     }
     fs::write(&skill_md, out)
         .unwrap_or_else(|e| die(&format!("cannot write {}: {e}", skill_md.display())));
+    index_add(&skill_md);
 
     println!(
         "skill {} [{}] {}",
@@ -1576,10 +1615,746 @@ fn cmd_uninstall_skill(o: &Opts) {
     }
     fs::remove_dir_all(dir)
         .unwrap_or_else(|e| die(&format!("cannot remove {}: {e}", dir.display())));
+    index_remove(&skill_md);
     println!(
         "uninstalled skill [{}] {name} — content recoverable via `brain history claude-skills {name}`",
         scope.label()
     );
+}
+
+// ---------------------------------------------------------------- skill index (find-skill / update-skill / scan-skills)
+
+// A "skill source" is any SKILL.md on the machine: harness dirs (~/.claude,
+// ~/.codex, ~/.agents, ~/.cursor), per-repo copies, plugin caches. Copies of
+// the same skill drift. The index at <global-brain>/skills.index is a plain
+// list of sources built by a bounded, pruned walk of `skill-roots`
+// (default: home). Lookups read the index and stat a few paths — they never
+// walk the filesystem. Known harness dirs are always probed directly, so a
+// fresh install is found before any rescan. A miss triggers one rescan.
+
+const INDEX_FILE: &str = "skills.index";
+const SCAN_MAX_DEPTH: usize = 8;
+const SCAN_PRUNE: &[&str] = &[
+    ".git", "node_modules", "target", "dist", "build", "out", ".next", ".turbo", ".cache",
+    ".venv", "venv", "__pycache__", "coverage", "vendor", "Pods", "DerivedData", ".gradle",
+    ".idea", ".cargo", ".rustup", ".npm", ".nvm", ".pyenv", ".local", ".docker", ".vscode",
+    ".Trash", "Library", "Applications", "Movies", "Music", "Pictures", ".bun", ".deno",
+    ".yarn", ".pnpm-store", ".ollama", ".conda", ".m2", ".gem", ".go", "go", ".zsh", ".oh-my-zsh",
+    ".tmp", ".lupe", ".iframer", ".Spotlight-V100", ".DocumentRevisions-V100",
+];
+// harness skill dirs relative to home (and to a repo root) — probed on every lookup
+const HARNESS_DIRS: &[&str] = &[".claude/skills", ".codex/skills", ".agents/skills", ".cursor/skills"];
+
+fn index_path() -> PathBuf {
+    global_root().join(INDEX_FILE)
+}
+
+fn expand_tilde(p: &str) -> PathBuf {
+    if p == "~" {
+        home_dir()
+    } else if let Some(rest) = p.strip_prefix("~/") {
+        home_dir().join(rest)
+    } else {
+        PathBuf::from(p)
+    }
+}
+
+fn tilde_display(p: &Path) -> String {
+    let s = p.to_string_lossy().to_string();
+    let h = home_dir().to_string_lossy().to_string();
+    match s.strip_prefix(&h) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') => format!("~{rest}"),
+        _ => s,
+    }
+}
+
+fn skill_roots_display() -> String {
+    config_get("skill-roots").unwrap_or_else(|| "~".to_string())
+}
+
+fn skill_roots() -> Vec<PathBuf> {
+    let home = home_dir();
+    let mut v: Vec<PathBuf> = skill_roots_display()
+        .split(',')
+        .map(|r| expand_tilde(r.trim()))
+        .filter(|p| p.is_dir())
+        .collect();
+    // harness + plugin dirs are covered even when roots are narrowed
+    let mut extra: Vec<PathBuf> = HARNESS_DIRS.iter().map(|d| home.join(d)).collect();
+    extra.push(home.join(skills_dir_name()));
+    extra.push(home.join(".claude").join("plugins"));
+    extra.push(home.join(".cursor"));
+    for e in extra {
+        if e.is_dir() && !v.iter().any(|r| e.starts_with(r)) {
+            v.push(e);
+        }
+    }
+    v
+}
+
+/// One line of the index / one located SKILL.md.
+#[derive(Clone)]
+struct SkillRef {
+    folder: String, // parent folder name — what harnesses use as the skill name
+    fname: String,  // frontmatter `name:` (may differ from folder, may be empty)
+    path: PathBuf,
+}
+
+fn front_name(raw: &str) -> String {
+    let mut lines = raw.lines();
+    if lines.next().map(|l| l.trim_end()) != Some("---") {
+        return String::new();
+    }
+    for l in lines {
+        if l.trim_end() == "---" {
+            break;
+        }
+        if let Some(v) = l.strip_prefix("name:") {
+            return v.trim().trim_matches('"').trim_matches('\'').to_string();
+        }
+    }
+    String::new()
+}
+
+fn skill_ref(path: PathBuf) -> SkillRef {
+    let folder = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    // read only the head: name: sits in the first few lines
+    let fname = fs::File::open(&path)
+        .ok()
+        .and_then(|mut f| {
+            let mut buf = [0u8; 2048];
+            let n = f.read(&mut buf).ok()?;
+            Some(String::from_utf8_lossy(&buf[..n]).to_string())
+        })
+        .map(|s| front_name(&s))
+        .unwrap_or_default();
+    SkillRef { folder, fname, path }
+}
+
+/// Bounded, pruned walk. Follows symlinked dirs once (canonical set stops loops).
+fn walk_skills(root: &Path, out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, dirs: &mut usize) {
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        let canon = match fs::canonicalize(&dir) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        if !seen.insert(canon) {
+            continue;
+        }
+        let rd = match fs::read_dir(&dir) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        *dirs += 1;
+        for e in rd.flatten() {
+            let ft = match e.file_type() {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            let name = e.file_name();
+            let n = name.to_string_lossy();
+            let p = e.path();
+            if n == "SKILL.md" {
+                if ft.is_file() || (ft.is_symlink() && p.is_file()) {
+                    out.push(p);
+                }
+                continue;
+            }
+            let is_dir = ft.is_dir() || (ft.is_symlink() && p.is_dir());
+            if is_dir && depth < SCAN_MAX_DEPTH && !SCAN_PRUNE.contains(&n.as_ref()) {
+                stack.push((p, depth + 1));
+            }
+        }
+    }
+}
+
+fn write_index(refs: &[SkillRef]) {
+    let path = index_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut s = String::new();
+    for r in refs {
+        s.push_str(&format!("{}\t{}\t{}\n", r.folder, r.fname, r.path.display()));
+    }
+    let tmp = path.with_extension("index.tmp");
+    fs::write(&tmp, s).unwrap_or_else(|e| die(&format!("cannot write index: {e}")));
+    fs::rename(&tmp, &path).unwrap_or_else(|e| die(&format!("cannot write index: {e}")));
+}
+
+fn read_index() -> Option<Vec<SkillRef>> {
+    let s = fs::read_to_string(index_path()).ok()?;
+    let mut v = vec![];
+    for line in s.lines() {
+        let mut it = line.splitn(3, '\t');
+        let (Some(folder), Some(fname), Some(path)) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
+        v.push(SkillRef {
+            folder: folder.to_string(),
+            fname: fname.to_string(),
+            path: PathBuf::from(path),
+        });
+    }
+    Some(v)
+}
+
+/// Full rebuild. Returns (refs, dirs visited, millis).
+fn scan_skills() -> (Vec<SkillRef>, usize, u128) {
+    let t0 = std::time::Instant::now();
+    let mut paths = vec![];
+    let mut seen = HashSet::new();
+    let mut dirs = 0usize;
+    for root in skill_roots() {
+        walk_skills(&root, &mut paths, &mut seen, &mut dirs);
+    }
+    paths.sort();
+    paths.dedup();
+    let refs: Vec<SkillRef> = paths.into_iter().map(skill_ref).collect();
+    write_index(&refs);
+    (refs, dirs, t0.elapsed().as_millis())
+}
+
+fn index_add(path: &Path) {
+    let Some(mut refs) = read_index() else { return };
+    if refs.iter().any(|r| r.path == path) {
+        return;
+    }
+    refs.push(skill_ref(path.to_path_buf()));
+    refs.sort_by(|a, b| a.path.cmp(&b.path));
+    write_index(&refs);
+}
+
+fn index_remove(path: &Path) {
+    let Some(mut refs) = read_index() else { return };
+    let before = refs.len();
+    refs.retain(|r| r.path != path);
+    if refs.len() != before {
+        write_index(&refs);
+    }
+}
+
+fn name_matches(r: &SkillRef, q: &str) -> bool {
+    r.folder.eq_ignore_ascii_case(q) || (!r.fname.is_empty() && r.fname.eq_ignore_ascii_case(q))
+}
+
+/// Fixed places a skill named `q` would sit, whether indexed or not.
+fn harness_candidates(q: &str) -> Vec<PathBuf> {
+    let home = home_dir();
+    let mut bases = vec![home.clone()];
+    if let Some(g) = find_git_root() {
+        if g != home {
+            bases.push(g);
+        }
+    }
+    let mut dirs: Vec<String> = HARNESS_DIRS.iter().map(|s| s.to_string()).collect();
+    let sd = skills_dir_name();
+    if !dirs.contains(&sd) {
+        dirs.push(sd);
+    }
+    let mut v = vec![];
+    for b in bases {
+        for d in &dirs {
+            let p = b.join(d).join(q).join("SKILL.md");
+            if p.is_file() {
+                v.push(p);
+            }
+        }
+    }
+    v
+}
+
+/// A located skill source with what a caller needs to compare copies.
+struct SkillSrc {
+    name: String,
+    path: PathBuf,
+    canonical: PathBuf,
+    desc: String,
+    mtime: u64,
+    hash: u64,
+    raw: String,
+}
+
+fn fnv1a(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn load_skill_src(r: &SkillRef) -> Option<SkillSrc> {
+    let raw = fs::read_to_string(&r.path).ok()?;
+    let f = parse_front(&raw);
+    Some(SkillSrc {
+        name: if r.folder.is_empty() { r.fname.clone() } else { r.folder.clone() },
+        canonical: fs::canonicalize(&r.path).unwrap_or_else(|_| r.path.clone()),
+        path: r.path.clone(),
+        desc: f.desc,
+        mtime: mtime_unix(&r.path),
+        hash: fnv1a(&raw),
+        raw,
+    })
+}
+
+/// Exact-name lookup: index + harness probes, dead lines pruned, one auto-rescan on miss.
+fn find_sources(q: &str, force_scan: bool, quiet: bool) -> Vec<SkillSrc> {
+    let mut scanned = force_scan || read_index().is_none();
+    let mut refs = if scanned {
+        let (r, dirs, ms) = scan_skills();
+        if !quiet {
+            eprintln!("indexed {} skill source(s) from {dirs} dirs in {ms}ms", r.len());
+        }
+        r
+    } else {
+        read_index().unwrap_or_default()
+    };
+    loop {
+        let mut hits: Vec<SkillRef> = refs.iter().filter(|r| name_matches(r, q)).cloned().collect();
+        // prune dead index lines
+        let dead: Vec<PathBuf> = hits.iter().filter(|r| !r.path.is_file()).map(|r| r.path.clone()).collect();
+        if !dead.is_empty() {
+            hits.retain(|r| r.path.is_file());
+            refs.retain(|r| !dead.contains(&r.path));
+            write_index(&refs);
+        }
+        // harness dirs, regardless of index freshness
+        let mut added = false;
+        for p in harness_candidates(q) {
+            if !hits.iter().any(|h| h.path == p) {
+                hits.push(skill_ref(p));
+                added = true;
+            }
+        }
+        if added {
+            for h in &hits {
+                if !refs.iter().any(|r| r.path == h.path) {
+                    refs.push(h.clone());
+                }
+            }
+            refs.sort_by(|a, b| a.path.cmp(&b.path));
+            write_index(&refs);
+        }
+        if hits.is_empty() && !scanned {
+            let (r, dirs, ms) = scan_skills();
+            if !quiet {
+                eprintln!("not in index — rescanned {dirs} dirs in {ms}ms");
+            }
+            refs = r;
+            scanned = true;
+            continue;
+        }
+        hits.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut out: Vec<SkillSrc> = hits.iter().filter_map(load_skill_src).collect();
+        // harness dirs first, then everything else; stable within group
+        out.sort_by_key(|s| location_label(&s.path).rank);
+        return out;
+    }
+}
+
+struct Loc {
+    rank: u8,
+    label: String,
+}
+
+fn location_label(p: &Path) -> Loc {
+    let home = home_dir();
+    let rel = p.strip_prefix(&home).ok();
+    let seg = |i: usize| rel.and_then(|r| r.iter().nth(i)).map(|s| s.to_string_lossy().to_string());
+    let first = seg(0).unwrap_or_default();
+    if let Some(r) = rel {
+        for d in HARNESS_DIRS {
+            if r.starts_with(d) {
+                return Loc { rank: 0, label: first.trim_start_matches('.').to_string() };
+            }
+        }
+        if r.starts_with(skills_dir_name()) {
+            return Loc { rank: 0, label: "global".to_string() };
+        }
+        if r.starts_with(".claude/plugins") {
+            return Loc { rank: 2, label: "claude plugin".to_string() };
+        }
+        if first == ".cursor" {
+            return Loc { rank: 0, label: "cursor".to_string() };
+        }
+    }
+    // nearest enclosing git repo
+    let cwd_root = find_git_root();
+    let mut d = p.parent();
+    while let Some(dir) = d {
+        if dir == home {
+            break;
+        }
+        if dir.join(".git").exists() {
+            let name = dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let here = cwd_root.as_deref() == Some(dir);
+            return Loc {
+                rank: 1,
+                label: if here { format!("repo {name} (here)") } else { format!("repo {name}") },
+            };
+        }
+        d = dir.parent();
+    }
+    Loc { rank: 3, label: "loose".to_string() }
+}
+
+fn skill_src_json(s: &SkillSrc, now: u64, same_as_first: bool) -> String {
+    let loc = location_label(&s.path);
+    format!(
+        "{{\"name\":{},\"path\":{},\"canonical\":{},\"location\":{},\"description\":{},\"updated\":{},\"age\":{},\"hash\":{},\"same_as_first\":{}}}",
+        jstr(&s.name),
+        jstr(&s.path.to_string_lossy()),
+        jstr(&s.canonical.to_string_lossy()),
+        jstr(&loc.label),
+        jstr(&s.desc),
+        if s.mtime > 0 { jstr(&iso_format(s.mtime)) } else { "null".to_string() },
+        jstr(&age_str(now, s.mtime)),
+        jstr(&format!("{:016x}", s.hash)),
+        same_as_first
+    )
+}
+
+fn print_sources(name: &str, srcs: &[SkillSrc], o: &Opts) {
+    let now = now_unix();
+    if o.paths {
+        for s in srcs {
+            println!("{}", s.path.display());
+        }
+        return;
+    }
+    if o.json {
+        let items: Vec<String> = srcs
+            .iter()
+            .map(|s| skill_src_json(s, now, s.hash == srcs[0].hash))
+            .collect();
+        println!("[{}]", items.join(","));
+        return;
+    }
+    let distinct: HashSet<u64> = srcs.iter().map(|s| s.hash).collect();
+    println!(
+        "{name} — {} source(s){}",
+        srcs.len(),
+        if srcs.len() > 1 {
+            if distinct.len() == 1 { ", all identical".to_string() } else { format!(", {} distinct version(s)", distinct.len()) }
+        } else {
+            String::new()
+        }
+    );
+    let newest = srcs.iter().map(|s| s.mtime).max().unwrap_or(0);
+    for (i, s) in srcs.iter().enumerate() {
+        let loc = location_label(&s.path);
+        let mut marks = vec![];
+        if s.canonical != s.path {
+            marks.push(format!("→ {}", tilde_display(&s.canonical)));
+        }
+        if srcs.len() > 1 {
+            if i > 0 {
+                marks.push(if s.hash == srcs[0].hash { "= #1".to_string() } else { "≠ #1".to_string() });
+            }
+            if s.mtime == newest && distinct.len() > 1 {
+                marks.push("newest".to_string());
+            }
+        }
+        println!(
+            "  {}. [{}] {} ({}){}",
+            i + 1,
+            loc.label,
+            tilde_display(&s.path),
+            age_str(now, s.mtime),
+            if marks.is_empty() { String::new() } else { format!("  {}", marks.join("  ")) }
+        );
+        if !s.desc.is_empty() {
+            println!("       {}", first_line_trunc(&s.desc, 110));
+        }
+    }
+}
+
+fn cmd_find_skill(o: &Opts) {
+    let q = o.positionals.get(1).map(|s| s.as_str());
+    let Some(q) = q else {
+        // no name: every indexed skill, grouped by name with copy counts
+        let refs = if o.scan || read_index().is_none() {
+            let (r, dirs, ms) = scan_skills();
+            eprintln!("indexed {} skill source(s) from {dirs} dirs in {ms}ms", r.len());
+            r
+        } else {
+            read_index().unwrap_or_default()
+        };
+        let mut names: Vec<(String, Vec<&SkillRef>)> = vec![];
+        for r in &refs {
+            let key = if r.folder.is_empty() { r.fname.clone() } else { r.folder.clone() };
+            match names.iter_mut().find(|(n, _)| *n == key) {
+                Some((_, v)) => v.push(r),
+                None => names.push((key, vec![r])),
+            }
+        }
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        if o.json {
+            let items: Vec<String> = names
+                .iter()
+                .map(|(n, v)| {
+                    format!(
+                        "{{\"name\":{},\"count\":{},\"paths\":[{}]}}",
+                        jstr(n),
+                        v.len(),
+                        v.iter().map(|r| jstr(&r.path.to_string_lossy())).collect::<Vec<_>>().join(",")
+                    )
+                })
+                .collect();
+            println!("[{}]", items.join(","));
+            return;
+        }
+        if o.paths {
+            for r in &refs {
+                println!("{}", r.path.display());
+            }
+            return;
+        }
+        for (n, v) in &names {
+            if v.len() == 1 {
+                println!("{n}  {}", tilde_display(&v[0].path));
+            } else {
+                println!("{n}  ({} copies)", v.len());
+                for r in v {
+                    println!("    {}", tilde_display(&r.path));
+                }
+            }
+        }
+        eprintln!("{} skill(s), {} source(s) — `brain find-skill <name>` for detail", names.len(), refs.len());
+        return;
+    };
+    let srcs = find_sources(q, o.scan, o.json || o.paths);
+    if srcs.is_empty() {
+        // partial matches as a hint
+        let refs = read_index().unwrap_or_default();
+        let ql = q.to_lowercase();
+        let mut near: Vec<String> = refs
+            .iter()
+            .filter(|r| r.folder.to_lowercase().contains(&ql) || r.fname.to_lowercase().contains(&ql))
+            .map(|r| if r.folder.is_empty() { r.fname.clone() } else { r.folder.clone() })
+            .collect();
+        near.sort();
+        near.dedup();
+        if o.json {
+            println!("[]");
+            exit(1);
+        }
+        if near.is_empty() {
+            die(&format!("no skill named '{q}' under {} — `brain scan-skills` after adding roots", skill_roots_display()));
+        }
+        eprintln!("brain: no skill named '{q}'. similar:");
+        for n in near.iter().take(15) {
+            eprintln!("  brain find-skill {n}");
+        }
+        exit(1);
+    }
+    print_sources(q, &srcs, o);
+    if !o.json && !o.paths {
+        // brain entry with the same name is a different thing — mention it
+        if collect_entries(Some("skills")).iter().any(|e| e.name == q) {
+            println!("  (also a brain entry: `brain get-skill {q}`)");
+        }
+    }
+}
+
+fn cmd_scan_skills(o: &Opts) {
+    let (refs, dirs, ms) = scan_skills();
+    if o.json {
+        println!(
+            "{{\"sources\":{},\"dirs\":{dirs},\"ms\":{ms},\"index\":{},\"roots\":[{}]}}",
+            refs.len(),
+            jstr(&index_path().to_string_lossy()),
+            skill_roots().iter().map(|r| jstr(&r.to_string_lossy())).collect::<Vec<_>>().join(",")
+        );
+        return;
+    }
+    let names: HashSet<&str> = refs.iter().map(|r| r.folder.as_str()).collect();
+    println!(
+        "indexed {} skill source(s), {} distinct name(s), {dirs} dirs walked in {ms}ms",
+        refs.len(),
+        names.len()
+    );
+    println!("roots: {}", skill_roots().iter().map(|r| tilde_display(r)).collect::<Vec<_>>().join(", "));
+    println!("index: {}", tilde_display(&index_path()));
+}
+
+/// Split a SKILL.md into (frontmatter block incl. both `---` lines, body). None if no frontmatter.
+fn split_front(raw: &str) -> Option<(String, String)> {
+    let mut lines = raw.lines();
+    if lines.next().map(|l| l.trim_end()) != Some("---") {
+        return None;
+    }
+    let mut n = 1;
+    let mut closed = false;
+    for l in lines {
+        n += 1;
+        if l.trim_end() == "---" {
+            closed = true;
+            break;
+        }
+    }
+    if !closed {
+        return None;
+    }
+    let all: Vec<&str> = raw.lines().collect();
+    let front = all[..n].join("\n") + "\n";
+    let body = all[n..].join("\n");
+    Some((front, body.trim_start_matches('\n').to_string()))
+}
+
+/// Replace (or insert) `description:` in a frontmatter block; drops YAML continuation lines.
+fn front_set_desc(front: &str, desc: &str) -> String {
+    let lines: Vec<&str> = front.lines().collect();
+    let mut out: Vec<String> = vec![];
+    let mut i = 0;
+    let mut done = false;
+    while i < lines.len() {
+        let l = lines[i];
+        if !done && l.starts_with("description:") {
+            out.push(format!("description: {desc}"));
+            done = true;
+            i += 1;
+            while i < lines.len() && (lines[i].starts_with(' ') || lines[i].starts_with('\t')) {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(l.to_string());
+        i += 1;
+    }
+    if !done {
+        // insert after name: if present, else right after the opening ---
+        let pos = out.iter().position(|l| l.starts_with("name:")).map(|p| p + 1).unwrap_or(1);
+        out.insert(pos, format!("description: {desc}"));
+    }
+    out.join("\n") + "\n"
+}
+
+fn cmd_update_skill(o: &Opts) {
+    let raw_name = o.positionals.get(1).unwrap_or_else(|| {
+        die("usage: brain update-skill <name> [content] [--file f] [--desc d] [--all|--at p|--global|--local|--sync]")
+    });
+    let name = raw_name.as_str();
+    let srcs = find_sources(name, o.scan, true);
+    if srcs.is_empty() {
+        die(&format!("no skill named '{name}' — `brain find-skill` / `brain install-skill {name}`"));
+    }
+
+    // --- what to write
+    let content: Option<String> = if o.sync {
+        None
+    } else if let Some(f) = &o.file {
+        Some(fs::read_to_string(f).unwrap_or_else(|e| die(&format!("cannot read {f}: {e}"))))
+    } else if o.positionals.len() > 2 {
+        Some(o.positionals[2..].join(" "))
+    } else {
+        stdin_content()
+    };
+    let sync_src: Option<&SkillSrc> = if o.sync {
+        if let Some(at) = &o.at {
+            let c = fs::canonicalize(expand_tilde(at)).unwrap_or_else(|_| PathBuf::from(at));
+            Some(srcs.iter().find(|s| s.canonical == c || s.path == c).unwrap_or_else(|| {
+                die(&format!("--at {at} is not a source of '{name}' — see `brain find-skill {name}`"))
+            }))
+        } else {
+            srcs.iter().max_by_key(|s| s.mtime)
+        }
+    } else {
+        None
+    };
+    if content.is_none() && o.desc.is_none() && sync_src.is_none() {
+        die("nothing to write — pass content, --file, stdin, --desc, or --sync");
+    }
+
+    // --- where to write
+    let home = home_dir();
+    let repo = find_git_root().or_else(|| env::current_dir().ok());
+    let mut targets: Vec<&SkillSrc> = if let (Some(at), false) = (&o.at, o.sync) {
+        let c = fs::canonicalize(expand_tilde(at)).unwrap_or_else(|_| PathBuf::from(at));
+        let t: Vec<&SkillSrc> = srcs.iter().filter(|s| s.canonical == c || s.path == c).collect();
+        if t.is_empty() {
+            die(&format!("--at {at} is not a source of '{name}' — see `brain find-skill {name}`"));
+        }
+        t
+    } else if o.global {
+        srcs.iter().filter(|s| s.path.starts_with(&home) && location_label(&s.path).rank == 0).collect()
+    } else if o.local {
+        let r = repo.clone().unwrap_or_else(|| die("cannot read cwd"));
+        srcs.iter().filter(|s| s.path.starts_with(&r)).collect()
+    } else if o.all || o.sync {
+        srcs.iter().collect()
+    } else if srcs.len() == 1 {
+        vec![&srcs[0]]
+    } else {
+        eprintln!("brain: '{name}' has {} sources — choose:", srcs.len());
+        for s in &srcs {
+            eprintln!("  --at {}", tilde_display(&s.path));
+        }
+        eprintln!("  --all      every source above");
+        eprintln!("  --global   harness dirs under ~   --local   this repo   --sync   newest → all");
+        exit(1);
+    };
+    if let Some(src) = sync_src {
+        targets.retain(|t| t.canonical != src.canonical);
+    }
+    // symlinked copies resolve to one file — write it once
+    let mut seen = HashSet::new();
+    targets.retain(|t| seen.insert(t.canonical.clone()));
+    if targets.is_empty() {
+        if let Some(src) = sync_src {
+            println!("nothing to sync — {} is the only copy", tilde_display(&src.path));
+        } else {
+            die("no matching source for that scope");
+        }
+        return;
+    }
+
+    let full_file = content.as_deref().map(|c| c.trim_start().starts_with("---\n")).unwrap_or(false);
+    let mut written = 0;
+    for t in targets {
+        let new_raw = if let Some(src) = sync_src {
+            if src.hash == t.hash {
+                println!("in sync   {}", tilde_display(&t.path));
+                continue;
+            }
+            src.raw.clone()
+        } else if full_file {
+            let mut c = content.clone().unwrap();
+            if let Some(d) = &o.desc {
+                if let Some((f, b)) = split_front(&c) {
+                    c = format!("{}\n{}", front_set_desc(&f, d), b);
+                }
+            }
+            c
+        } else {
+            let (mut front, old_body) = split_front(&t.raw).unwrap_or_else(|| {
+                (format!("---\nname: {name}\n---\n"), t.raw.clone())
+            });
+            if let Some(d) = &o.desc {
+                front = front_set_desc(&front, d);
+            }
+            let body = content.as_deref().unwrap_or(&old_body).trim_end();
+            format!("{front}\n{body}\n")
+        };
+        if new_raw == t.raw {
+            println!("unchanged {}", tilde_display(&t.path));
+            continue;
+        }
+        backup_to_trash(&global_root(), "claude-skills", name, &t.canonical);
+        fs::write(&t.canonical, &new_raw)
+            .unwrap_or_else(|e| die(&format!("cannot write {}: {e}", t.path.display())));
+        println!("updated   [{}] {}", location_label(&t.path).label, tilde_display(&t.path));
+        written += 1;
+    }
+    if written > 0 {
+        println!("{written} file(s) written — previous versions: `brain history claude-skills {name}`");
+    }
 }
 
 // ---------------------------------------------------------------- help texts
@@ -1599,6 +2374,9 @@ usage: brain <command> [args] [--global|-g] [--local|-l] [--json]
   get-skill <name>             print a skill entry
   install-skill <name>         scaffold an agent skill (.claude/skills/<name>/SKILL.md)
   uninstall-skill <name>       remove an agent skill (backup kept in brain trash)
+  find-skill [name]            every SKILL.md copy of a skill on this machine (--paths, --json)
+  update-skill <name>          rewrite one/all copies (--all, --at p, --global, --local, --sync)
+  scan-skills                  rebuild the skill index (auto on first use / miss)
   add <cat> <name> [content]   store an entry (--file, --desc, --tags, or pipe stdin)
   list [category]              list everything in both scopes
   rm <category> <name>         delete an entry (previous version kept)
@@ -1606,7 +2384,7 @@ usage: brain <command> [args] [--global|-g] [--local|-l] [--json]
   restore <category> <name>    bring back the latest (or `ts`) saved version
   apis|skills|mcps|... [terms] list or search a single category
   path [category name]         show brain locations or an entry's file path
-  config get|set|list          tool settings (local-dir \".brain\", skills-dir \".claude/skills\")
+  config get|set|list          tool settings (local-dir, skills-dir, skill-roots)
   usage                        full agent-oriented manual
 
 every entry carries created/updated timestamps; ages show as (2h), (3d), (5mo).
@@ -1671,6 +2449,9 @@ AGENT CHEATSHEET
   Undo a bad save          brain history apis stripe && brain restore apis stripe [ts]
   Create a harness skill   brain install-skill pr-review --desc \"use when reviewing PRs\" --file body.md
   Remove a harness skill   brain uninstall-skill pr-review   (backup kept in trash)
+  Where is a skill?        brain find-skill pr-review        (every copy, drift marked)
+  Update every copy        brain update-skill pr-review --all --file body.md
+  Sync copies              brain update-skill pr-review --sync   (newest → all)
   Machine output           add --json to search/recall/recent/list/get
   Multi-line content       prefer --file or stdin; inline args are joined with spaces
 
@@ -1685,6 +2466,9 @@ COMMANDS
   restore <category> <name> [ts]   bring back latest or specific version (current one is kept too)
   install-skill <name> [content]   scaffold an agent skill folder + SKILL.md (--desc, --file, stdin)
   uninstall-skill <name>           remove an agent skill (SKILL.md backed up to brain trash)
+  find-skill [name]                locate every SKILL.md copy (--paths | --json; no name = all)
+  update-skill <name> [content]    rewrite copies: --all | --at <path> | --global | --local | --sync
+  scan-skills                      rebuild the skill index over skill-roots
   list [category]                  list entries in both scopes, with ages
   recent [category]                newest entries first (-n for more)
   search <terms...>                ranked search (name > tags > description > body; recency boosts)
@@ -1692,7 +2476,7 @@ COMMANDS
   remember / recall                aliases for memory save / memory query
   <category> [terms]               e.g. `brain apis stripe` — list or search one category
   path [category name]             brain locations, or one entry's file path
-  config get|set|list              settings; keys: local-dir (\".brain\"), skills-dir (\".claude/skills\")
+  config get|set|list              settings; keys: local-dir, skills-dir, skill-roots
   usage | help | version
 
 AGENT SKILLS (install-skill / uninstall-skill)
@@ -1714,6 +2498,34 @@ AGENT SKILLS (install-skill / uninstall-skill)
   `brain install-skill <name> --file <trash-file>`.
   Different harness? `brain config set skills-dir <relative/path>`.
 
+SKILL SOURCES (find-skill / update-skill / scan-skills)
+  The same skill often exists as several SKILL.md copies: ~/.claude/skills,
+  ~/.codex/skills, ~/.agents/skills, ~/.cursor/skills, per-repo copies, the
+  repo that authored it, plugin caches. They drift. brain keeps a plain-text
+  index of every SKILL.md under `skill-roots` (default: home) at
+  <global-brain>/skills.index — built by a pruned, depth-limited walk that
+  skips .git/node_modules/target/caches. Lookups read the index and stat a
+  few paths (~ms); they never walk. Standard harness dirs are probed directly
+  on every lookup, so a fresh install is found before any rescan; a miss
+  triggers one automatic rescan.
+  brain find-skill <name>        every copy: location label, age, `= #1`/`≠ #1`
+                                 (identical / drifted vs the first), `newest`,
+                                 symlink targets. --paths for bare paths, --json
+                                 (hash field groups identical copies). Matches the
+                                 folder name or the frontmatter `name:`.
+  brain find-skill               all indexed skills with copy counts.
+  brain update-skill <name> ...  content via inline / --file / stdin; --desc for the
+                                 description. Body content keeps each copy's own
+                                 frontmatter; a full file (starts with ---) replaces
+                                 it. Targets: --all, --at <path>, --global (harness
+                                 dirs under ~), --local (this repo). --sync pushes the
+                                 newest copy (or --at <path>) to every other copy.
+                                 With several copies and no target flag it lists them
+                                 and stops. Every overwrite is backed up to brain
+                                 trash: `brain history claude-skills <name>`.
+  brain scan-skills              rebuild the index (prints sources, dirs, ms).
+  brain config set skill-roots ~/code,~/work   narrow the walk (harness dirs stay in).
+
 NAMING RULE (remember)
   `brain remember <first-arg> ...` treats the first arg as the entry name ONLY
   if it is slug-like (lowercase letters, digits, - _). Otherwise everything is
@@ -1733,7 +2545,21 @@ CONVENTIONS FOR AGENTS
 
 // ---------------------------------------------------------------- main
 
+#[cfg(unix)]
+fn reset_sigpipe() {
+    // `brain ... | head` must not panic: restore default SIGPIPE (Rust ignores it at startup)
+    extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+    }
+    unsafe {
+        signal(13, 0);
+    }
+}
+#[cfg(not(unix))]
+fn reset_sigpipe() {}
+
 fn main() {
+    reset_sigpipe();
     let raw: Vec<String> = env::args().skip(1).collect();
     let o = match parse_opts(&raw) {
         Ok(o) => o,
@@ -1761,6 +2587,9 @@ fn main() {
         "get-skill" | "skill" => cmd_get_skill(&o),
         "install-skill" | "skill-install" => cmd_install_skill(&o),
         "uninstall-skill" | "skill-uninstall" | "remove-skill" => cmd_uninstall_skill(&o),
+        "find-skill" | "skill-find" | "where-skill" => cmd_find_skill(&o),
+        "update-skill" | "skill-update" => cmd_update_skill(&o),
+        "scan-skills" | "index-skills" | "skills-scan" => cmd_scan_skills(&o),
         "rm" | "remove" | "delete" => cmd_rm(&o),
         "history" | "versions" => cmd_history(&o),
         "restore" => cmd_restore(&o),

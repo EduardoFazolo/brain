@@ -10,7 +10,7 @@ One place for skills, API notes, memories, MCP notes — anything an agent might
 cargo install --path .
 ```
 
-Cross-platform (macOS / Linux / Windows) — pure `std`, no platform-specific code.
+Cross-platform (macOS / Linux / Windows) — pure `std`; the only platform-specific line resets SIGPIPE on unix so `brain ... | head` exits quietly.
 
 ## Time is first-class
 
@@ -44,6 +44,28 @@ brain uninstall-skill pr-review            # removes; SKILL.md + helper files ba
 ```
 
 Scope: local (`<repo>/.claude/skills/`, git-ignored automatically) when inside a git repo, else global (`~/.claude/skills/`); force with `--local` / `--global`. It eliminates hand-building the folder/frontmatter — the command scaffolds it right and prints instructions for finishing the skill. Recover uninstalled skills with `brain history claude-skills <name>`. Other harness? `brain config set skills-dir <relative/path>`.
+
+### Skill sources: find & update every copy
+
+The same skill tends to exist several times — `~/.claude/skills`, `~/.codex/skills`, `~/.agents/skills`, `~/.cursor/skills`, a copy per repo, the repo that authored it, plugin caches — and the copies drift.
+
+```sh
+brain find-skill senior-reviewer          # every SKILL.md copy, drift marked
+brain find-skill senior-reviewer --paths  # bare paths, pipe-friendly
+brain find-skill                          # all skills with copy counts
+brain update-skill senior-reviewer --sync             # newest copy → all others
+brain update-skill senior-reviewer --all --file new.md
+brain update-skill senior-reviewer --at ~/.codex/skills/senior-reviewer/SKILL.md --desc "..."
+```
+
+```
+senior-reviewer — 3 source(s), 2 distinct version(s)
+  1. [claude] ~/.claude/skills/senior-reviewer/SKILL.md (2w)
+  2. [codex] ~/.codex/skills/senior-reviewer/SKILL.md (1w)  ≠ #1  newest
+  3. [repo matchmaker] ~/work/matchmaker/.claude/SKILLS/senior-reviewer/SKILL.md (2w)  ≠ #1
+```
+
+Lookups are ~ms: they read a plain-text index (`~/.brain/skills.index`) and stat a few paths, never walk the disk. The index is built by `brain scan-skills` — a pruned, depth-limited walk of `skill-roots` (default: your home; narrow with `brain config set skill-roots ~/code,~/work`) that skips `.git`, `node_modules`, `target`, caches. It runs automatically on first use and once on a miss; standard harness dirs are probed directly every time, so a fresh install is found without rescanning. `install-skill` / `uninstall-skill` keep it current. Body updates keep each copy's own frontmatter; a full file (starting with `---`) replaces it. Every overwrite is snapshotted to the brain trash (`brain history claude-skills <name>`).
 
 ## Storage
 

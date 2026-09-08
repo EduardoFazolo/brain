@@ -1,3 +1,8 @@
 target/
 .lupe/
 .claude/
+
+# Lupe
+.lupeignore
+.lupeshared
+.lupe-branch
